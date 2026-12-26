@@ -54,7 +54,7 @@ def create(client, actors, key):
         json=dict(
             restaurant_id=actors["restaurants"][0]["id"],
             pickup=NEAR,
-            dropoff={"lat": 28.62, "lng": 77.22},
+            dropoff={"lat": NEAR["lat"] + 0.01, "lng": NEAR["lng"] + 0.01},
             total=500,
         ),
     )
@@ -126,7 +126,7 @@ def simulate(client, count):
                 list(
                     pool.map(
                         lambda r: move(
-                            client, r, 28.61 + tick / 10000
+                            client, r, NEAR["lat"] + tick / 10000
                         ).raise_for_status(),
                         riders,
                     )
