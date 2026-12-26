@@ -1,12 +1,14 @@
 import logging
 import math
+import threading
 import time
 from uuid import uuid4
 
-from store import db, distance, record
+from store import POSTGRES, db, distance, record
 
 RADIUS = 5
 TTL = 30
+running = threading.Lock()
 
 
 def nearest(conn, order, now):
@@ -15,10 +17,20 @@ def nearest(conn, order, now):
     width = min(180, delta / max(0.00001, math.cos(math.radians(abs(lat) + delta))))
     if abs(lng) + width >= 180:
         width = 360
+    region = (
+        "riders r WHERE point(r.lng,r.lat) <@ box(point(?,?),point(?,?))"
+        if POSTGRES
+        else "geo g CROSS JOIN riders r ON r.rowid=g.rid "
+        "WHERE g.north>=? AND g.south<=? AND g.east>=? AND g.west<=?"
+    )
+    bounds = (
+        (lng - width, lat - delta, lng + width, lat + delta)
+        if POSTGRES
+        else (lat - delta, lat + delta, lng - width, lng + width)
+    )
     candidates = conn.execute(
-        """
-        SELECT r.id,r.lat,r.lng FROM geo g CROSS JOIN riders r ON r.rowid=g.rid
-        WHERE g.north>=? AND g.south<=? AND g.east>=? AND g.west<=?
+        f"""
+        SELECT r.id,r.lat,r.lng FROM {region}
           AND r.seen>? AND r.load<r.capacity
           AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.rider=r.id
               AND f.state='pending' AND f.expires>?)
@@ -26,10 +38,7 @@ def nearest(conn, order, now):
               AND f.expires>?)
     """,
         (
-            lat - delta,
-            lat + delta,
-            lng - width,
-            lng + width,
+            *bounds,
             now - 60,
             now,
             order["id"],
@@ -72,6 +81,26 @@ def dispatch_one():
         return True
 
 
+def run_until_idle():
+    if not running.acquire(blocking=False):
+        return
+    try:
+        drain()
+    finally:
+        running.release()
+
+
+def drain():
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        if dispatch_one():
+            continue
+        with db() as conn:
+            if not conn.execute("SELECT 1 FROM jobs LIMIT 1").fetchone():
+                return
+        time.sleep(0.5)
+
+
 def worker(stop):
     while not stop.is_set():
         try:
@@ -91,7 +120,7 @@ def accept(conn, rider, offer):
     ).fetchone()
     if not row:
         return None
-    order = row[0]
+    order = row["order_id"]
     if not conn.execute(
         """UPDATE riders SET load=load+1 WHERE id=? AND load<capacity
         AND seen>?""",

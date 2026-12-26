@@ -3,6 +3,13 @@ import os
 import sqlite3
 import time
 from contextlib import contextmanager
+from functools import lru_cache
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+POSTGRES = os.getenv("DATABASE_URL")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS riders(
@@ -30,8 +37,33 @@ CREATE INDEX IF NOT EXISTS history ON events(order_id,seq);
 """
 
 
+@lru_cache
+def pool():
+    return ConnectionPool(
+        POSTGRES,
+        min_size=0,
+        max_size=8,
+        open=True,
+        kwargs={"row_factory": dict_row, "prepare_threshold": None},
+    )
+
+
+class Postgres:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, query, args=()):
+        return self.conn.execute(query.replace("?", "%s"), args)
+
+
 @contextmanager
 def db(write=False):
+    if POSTGRES:
+        with pool().connection() as conn:
+            if write:
+                conn.execute("SELECT pg_advisory_xact_lock(423106)")
+            yield Postgres(conn)
+        return
     conn = sqlite3.connect(os.getenv("DATABASE", "tomato.sqlite"), timeout=10)
     conn.row_factory = sqlite3.Row
     try:
@@ -44,6 +76,18 @@ def db(write=False):
 
 
 def initialize():
+    if POSTGRES:
+        schema = SCHEMA.replace("REAL", "DOUBLE PRECISION").replace(
+            "total INTEGER", "total BIGINT"
+        )
+        schema = schema.replace("seq INTEGER PRIMARY KEY", "seq BIGSERIAL PRIMARY KEY")
+        schema = schema.replace(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS geo USING rtree(rid, south, north, west, east);",
+            "CREATE INDEX IF NOT EXISTS geo ON riders USING gist (point(lng,lat));",
+        )
+        with db(True) as conn:
+            conn.execute(schema)
+        return
     with db() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
@@ -59,6 +103,13 @@ def distance(lat, lng, other_lat, other_lng):
 
 
 def ping(conn, rider, lat, lng):
+    if POSTGRES:
+        return bool(
+            conn.execute(
+                "UPDATE riders SET lat=?,lng=?,seen=? WHERE id=?",
+                (lat, lng, time.time(), rider),
+            ).rowcount
+        )
     row = conn.execute(
         "UPDATE riders SET lat=?,lng=?,seen=? WHERE id=? RETURNING rowid",
         (lat, lng, time.time(), rider),

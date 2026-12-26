@@ -1,0 +1,9 @@
+.env*
+*.sqlite*
+.pytest_cache
+__pycache__
+test_live.py
+simulate.py
+.git
+Dockerfile
+render.yaml

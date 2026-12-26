@@ -12,7 +12,8 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 import jwt
-from fastapi import Depends, FastAPI, Header, Request
+import psycopg
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -20,7 +21,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException
 
 import dispatch
-from store import db, initialize, ping, record, snapshot
+from store import POSTGRES, db, initialize, ping, record, snapshot
+
+SERVERLESS = bool(os.getenv("VERCEL"))
+if SERVERLESS and not (
+    POSTGRES and os.getenv("JWT_SECRET") and os.getenv("WEBHOOK_SECRET")
+):
+    raise RuntimeError("Vercel requires DATABASE_URL, JWT_SECRET and WEBHOOK_SECRET")
 
 SECRET = os.getenv("JWT_SECRET") or secrets.token_hex(32)
 WEBHOOK = os.getenv("WEBHOOK_SECRET") or secrets.token_hex(32)
@@ -45,6 +52,9 @@ def throttle(subject):
 @asynccontextmanager
 async def lifespan(app):
     initialize()
+    if SERVERLESS:
+        yield
+        return
     stop = threading.Event()
     worker = threading.Thread(target=dispatch.worker, args=(stop,), daemon=True)
     worker.start()
@@ -54,6 +64,17 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Tomato Live", lifespan=lifespan)
+
+
+@app.get("/internal/dispatch", include_in_schema=False)
+def recover(request: Request, background: BackgroundTasks):
+    secret = os.getenv("CRON_SECRET")
+    if not secret or not hmac.compare_digest(
+        request.headers.get("authorization", ""), "Bearer " + secret
+    ):
+        fail(401, "Invalid worker credentials")
+    background.add_task(dispatch.run_until_idle)
+    return {"ok": True}
 
 
 def fail(code, message):
@@ -76,6 +97,7 @@ async def validation(request, exc):
 
 
 @app.exception_handler(sqlite3.Error)
+@app.exception_handler(psycopg.Error)
 async def unavailable(request, exc):
     return JSONResponse(
         {"error": {"code": 503, "message": "Database unavailable"}}, 503
@@ -189,7 +211,12 @@ def create(
     if role != "customer":
         fail(403, "Customer required")
     payload = body.model_dump_json()
-    with db(True) as conn:
+    with db(not POSTGRES) as conn:
+        if POSTGRES:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(?),hashtext(?))",
+                (customer, idem),
+            )
         row = conn.execute(
             "SELECT id,payload FROM orders WHERE customer=? AND idem=?",
             (customer, idem),
@@ -234,9 +261,11 @@ TRANSITIONS = {
 
 
 @app.post("/api/orders/{id}/status")
-def status(id: str, body: Status, user: User):
+def status(id: str, body: Status, user: User, background: BackgroundTasks):
     role = user[0]
     with db(True) as conn:
+        if POSTGRES:
+            conn.execute("SELECT id FROM orders WHERE id=? FOR UPDATE", (id,))
         data = authorized(conn, id, user)
         old, new = data["status"], body.status
         if new == "CANCELLED":
@@ -267,6 +296,8 @@ def status(id: str, body: Status, user: User):
         record(conn, id, new, now)
         if new == "READY":
             conn.execute("INSERT INTO jobs VALUES(?,?)", (id, now))
+            if SERVERLESS:
+                background.add_task(dispatch.run_until_idle)
         if new in ("DELIVERED", "CANCELLED") and data["rider_id"]:
             conn.execute(
                 "UPDATE riders SET load=load-1 WHERE id=?", (data["rider_id"],)
@@ -282,7 +313,7 @@ def check_rider(user, key):
 @app.post("/api/riders/{id}/location")
 def location(id: str, body: Point, user: User):
     check_rider(user, id)
-    with db(True) as conn:
+    with db(not POSTGRES) as conn:
         if not ping(conn, id, body.lat, body.lng):
             fail(404, "Rider not found")
     return {"ok": True}
@@ -368,16 +399,18 @@ async def webhook(
 
 def pay(body):
     key = body.data.order_id
-    with db(True) as conn:
+    with db(not POSTGRES) as conn:
         row = conn.execute(
-            "SELECT total,paid,status FROM orders WHERE id=?", (key,)
+            "SELECT total,paid,status FROM orders WHERE id=?"
+            + (" FOR UPDATE" if POSTGRES else ""),
+            (key,),
         ).fetchone()
         if not row:
             fail(404, "Order not found")
         if row["paid"] or row["status"] != "PLACED" or row["total"] != body.data.amount:
             fail(409, "Payment rejected")
         if not conn.execute(
-            "INSERT OR IGNORE INTO payments VALUES(?,?)", (body.id, key)
+            "INSERT INTO payments VALUES(?,?) ON CONFLICT DO NOTHING", (body.id, key)
         ).rowcount:
             fail(409, "Duplicate event")
         conn.execute("UPDATE orders SET paid=1 WHERE id=?", (key,))
@@ -386,7 +419,9 @@ def pay(body):
 
 def changes(key, cursor):
     with db() as conn:
-        conn.execute("BEGIN")
+        conn.execute(
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ" if POSTGRES else "BEGIN"
+        )
         data = snapshot(conn, key)
         events = conn.execute(
             "SELECT seq,status,at FROM events WHERE order_id=? AND seq>? ORDER BY seq",

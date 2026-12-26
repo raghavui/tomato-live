@@ -1,0 +1,10 @@
+{
+  "framework": "fastapi",
+  "regions": ["iad1"],
+  "functions": {
+    "app.py": { "maxDuration": 60 }
+  },
+  "crons": [
+    { "path": "/internal/dispatch", "schedule": "0 0 * * *" }
+  ]
+}

@@ -104,15 +104,20 @@ def simulate(client, count):
     active = Counter()
     peak = 0
     tick = 0
-    with ThreadPoolExecutor(24) as pool:
-        jobs = [pool.submit(ready, client, actors, str(i)) for i in range(count)]
+    with ThreadPoolExecutor(24) as orders, ThreadPoolExecutor(32) as pool:
+        jobs = [orders.submit(ready, client, actors, str(i)) for i in range(count)]
 
         def poll(rider):
             for offer in inbox(client, rider):
-                result = (
-                    claim(client, rider, offer["offer_id"]).raise_for_status().json()
-                )
+                response = claim(client, rider, offer["offer_id"])
+                if response.status_code == 409:
+                    continue
+                result = response.raise_for_status().json()
                 return rider, result["id"]
+
+        def complete(rider, key):
+            for state in ("PICKED_UP", "DELIVERED"):
+                change(client, rider, key, state).raise_for_status()
 
         while len(assigned) < count:
             elapsed = time.monotonic() - start
@@ -127,6 +132,7 @@ def simulate(client, count):
                     )
                 )
                 tick += 5
+            deliveries = []
             for result in pool.map(poll, riders):
                 if result:
                     rider, key = result
@@ -136,9 +142,10 @@ def simulate(client, count):
                     peak = max(peak, active[rider["id"]])
                     assert peak <= 2
                     if count > 200:
-                        for state in ("PICKED_UP", "DELIVERED"):
-                            change(client, rider, key, state).raise_for_status()
-                        active[rider["id"]] -= 1
+                        deliveries.append((rider, pool.submit(complete, rider, key)))
+            for rider, task in deliveries:
+                task.result()
+                active[rider["id"]] -= 1
         assert assigned == {job.result() for job in jobs}
     print(
         f"{count} unique assignments, 100 riders, peak load {peak}, {time.monotonic() - start:.2f}s"

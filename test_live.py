@@ -24,11 +24,25 @@ from simulate import (
 
 @pytest.fixture
 def api(tmp_path, monkeypatch):
+    import store
+
+    if store.POSTGRES:
+        from uuid import uuid4
+
+        schema = "test_" + uuid4().hex
+        with store.db(True) as conn:
+            conn.execute(f"CREATE SCHEMA {schema}")
+        store.pool().close()
+        monkeypatch.setattr(
+            store, "POSTGRES", store.POSTGRES + f"?options=-csearch_path%3D{schema}"
+        )
+        store.pool.cache_clear()
     monkeypatch.setenv("DATABASE", str(tmp_path / "test.sqlite"))
     import app
 
     monkeypatch.setattr(app, "WEBHOOK", SECRET)
     monkeypatch.setattr(app, "EVAL", True)
+    monkeypatch.setattr(app, "windows", {})
     server = uvicorn.Server(
         uvicorn.Config(app.app, host="127.0.0.1", port=0, log_level="warning")
     )
@@ -47,6 +61,11 @@ def api(tmp_path, monkeypatch):
     finally:
         server.should_exit = True
         thread.join()
+        if store.POSTGRES:
+            with store.db(True) as conn:
+                conn.execute(f"DROP SCHEMA {schema} CASCADE")
+            store.pool().close()
+            store.pool.cache_clear()
 
 
 def wait_offer(api, rider):
@@ -154,7 +173,7 @@ def test_timeout(api, monkeypatch):
     with db() as conn:
         expires = conn.execute(
             "SELECT expires FROM offers WHERE id=?", (first,)
-        ).fetchone()[0]
+        ).fetchone()["expires"]
     assert 28 < expires - time.time() <= 30
     time.sleep(30)
     second = wait_offer(api, far)
@@ -212,5 +231,8 @@ def test_parallel_workers(api):
     rider = next(r for r in actors["riders"] if r["id"] == rows[0]["rider"])
     claim(api, rider, rows[0]["id"]).raise_for_status()
     with db() as conn:
-        assert conn.execute("SELECT sum(load) FROM riders").fetchone()[0] == 1
+        assert (
+            conn.execute("SELECT sum(load) AS total FROM riders").fetchone()["total"]
+            == 1
+        )
         assert not conn.execute("SELECT * FROM jobs").fetchone()

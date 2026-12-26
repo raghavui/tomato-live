@@ -1,6 +1,16 @@
 # Tomato Live
 
-FastAPI, SQLite WAL and R*Tree, a background dispatch worker and server-sent events. Python 3.13. Run one instance on a local filesystem. The API and worker share a durable database.
+FastAPI, a durable dispatch queue and server-sent events. Python 3.13. Local development defaults to SQLite WAL and R*Tree. The public evaluation instance uses Vercel and Neon PostgreSQL.
+
+## Live deployment
+
+- [API documentation](https://tomato-live-six-virid.vercel.app/docs)
+- [Health check](https://tomato-live-six-virid.vercel.app/health)
+- [OpenAPI schema](https://tomato-live-six-virid.vercel.app/openapi.json)
+
+Set DATABASE_URL to a PostgreSQL connection string and configure JWT_SECRET, WEBHOOK_SECRET, ENABLE_EVAL and CRON_SECRET in Vercel. Deploy with `vercel deploy --prod`. The database initializes on startup. PostgreSQL uses a GiST index on rider coordinates and a transaction-scoped advisory lock for dispatch and state transitions across instances. Location writes lock only the affected rider row. Payments lock the order row. Order creation locks the customer and idempotency key pair.
+
+On Vercel, READY schedules a background task after the HTTP response. The worker drains the durable queue for up to 45 seconds. The daily recovery cron handles stranded jobs. A cold start or interrupted invocation can delay retries. Reconnect SSE streams using Last-Event-ID when the 60-second function limit closes a connection. Rate limits are local to each instance.
 
 ## Start an evaluation instance
 
