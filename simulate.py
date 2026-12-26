@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 
 NEAR = {"lat": 28.61, "lng": 77.21}
-SECRET = os.getenv("WEBHOOK_SECRET", "REPLACE_WITH_EVALUATION_KEY")
+SECRET = os.getenv("WEBHOOK_SECRET") or secrets.token_hex(32)
 
 
 def headers(actor):

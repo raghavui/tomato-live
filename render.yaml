@@ -8,6 +8,6 @@ services:
       - key: ENABLE_EVAL
         value: "1"
       - key: WEBHOOK_SECRET
-        value: REPLACE_WITH_EVALUATION_KEY
+        sync: false
       - key: JWT_SECRET
         generateValue: true

@@ -17,12 +17,35 @@ On Vercel, READY schedules a background task after the HTTP response. The worker
 ```sh
 pip install -r requirements.txt pytest
 export ENABLE_EVAL=1
-export WEBHOOK_SECRET=REPLACE_WITH_EVALUATION_KEY
+export WEBHOOK_SECRET=$(python -c 'import secrets; print(secrets.token_hex(32))')
 export JWT_SECRET=$(python -c 'import secrets; print(secrets.token_hex(32))')
 uvicorn app:app
 ```
 
-PowerShell uses `$env:ENABLE_EVAL="1"` and `$env:WEBHOOK_SECRET="REPLACE_WITH_EVALUATION_KEY"`. The JWT key defaults to a random per-process key. Set a stable key to preserve tokens across restarts. Open [Swagger](http://127.0.0.1:8000/docs) or fetch `/openapi.json`. Health check is `/health`.
+PowerShell uses `$env:ENABLE_EVAL="1"` and `$env:WEBHOOK_SECRET = python -c "import secrets; print(secrets.token_hex(32))"`. The JWT key defaults to a random per-process key. Set a stable key to preserve tokens across restarts. Open [Swagger](http://127.0.0.1:8000/docs) or fetch `/openapi.json`. Health check is `/health`.
+
+Copy `.env.example` to `.env` for local configuration and supply your own keys. Run `uvicorn app:app --env-file .env` to load it. Export the same webhook key in the simulator shell. For the hosted evaluation, use the signing key supplied in the brief. Keep keys outside Git.
+
+## Test logins
+
+There are no shared passwords. Use the actor endpoint below to mint a fresh customer, restaurant and rider login. In Swagger, select Authorize and paste the corresponding token without the Bearer prefix. Switch tokens for each role. The admin role requires a trusted operator to issue a token using the configured server key.
+
+## Feature status
+
+| Feature | Status |
+| --- | --- |
+| Roles, validation, order transitions and idempotency | Implemented |
+| Signed payment verification and replay rejection | Implemented |
+| Nearest-rider dispatch, capacity checks and 30-second expiry | Implemented |
+| SSE tracking, ETA, grounded support and delay labels | Implemented |
+| Rate limiting | Per instance |
+| Route batching and surge assignment | Not implemented |
+
+The live 300-order simulation completed in 65.11 seconds with 100 riders, zero duplicate assignments and peak load one. The local 200-order run reached capacity two. See [architecture and trade-offs](ARCHITECTURE.md).
+
+## AI usage log
+
+The project brief and deployment choices came from the user. OpenAI Codex generated the backend, tests, simulator and documentation, helped debug the load tests, and configured and verified the Vercel and Neon deployment. Runtime support uses a local intent classifier and authorized data lookups.
 
 ## API walkthrough
 
